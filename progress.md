@@ -1,0 +1,75 @@
+# 进度记录
+
+## 2026-04-17 模型与特征工程重构
+- 用户要求已切换为：按 `todo.md` 将 `agent_ppo` 重构为 `CNN + MLP + GRU`，并同步改造特征工程。
+- 已读取 `todo.md`、`task_plan.md`、`progress.md`、`findings.md`，按 `planning-with-files-zh` 恢复上下文。
+- 已确认当前代码现状：
+  - `preprocessor.py` 仍输出旧版 82 维 hand-crafted feature
+  - `model.py` 仍是单 MLP
+  - 训练/推理链路没有 RNN hidden state 管理
+- 已确定本次实现路径：
+  - 采用 `todo.md` 的正式版，不落扩展维
+  - 在 preprocessor 内维护 `seq_len=8` 历史窗口
+  - observation 改为“8 帧序列展平”
+  - 模型内部恢复为 `CNN + MLP + GRU + Actor/Critic`
+- 已完成代码改造：
+  - `code/agent_ppo/conf/conf.py` 新增 `GRID_SIZE=21`、`GRID_CHANNELS=6`、`SEQ_LEN=8`、`VEC_FEATURE_DIM=30`，并将 `DIM_OF_OBSERVATION` 改为 `21408`
+  - `code/agent_ppo/feature/preprocessor.py` 已删除旧版 82 维特征拼接，改为输出“单帧 2676 维 + 8 帧历史窗口”
+  - 摘要特征按正式版固定为 30 维：资源/技能 4 + 阶段 5 + 威胁 5 + 移动动作级 16
+  - 局部网格按正式版固定为 6 通道：obstacle / monster1 / monster2 / treasure / buff / hero
+  - `code/agent_ppo/model/model.py` 已改为 `CNN + MLP + GRU + Actor/Critic`
+- 已完成验证：
+  - `ast.parse` 通过：`conf.py`、`preprocessor.py`、`definition.py`、`model.py`
+  - 模型前向 shape 通过：`obs=(2,21408) -> logits=(2,16), value=(2,1)`
+  - preprocessor 合成样例通过：输出特征长度 `21408`，合法动作长度 `16`
+- `python -m py_compile` 本次未作为最终验证依据：
+  - 因仓库已有 `__pycache__` 文件重命名权限问题触发 `[WinError 5]`
+  - 这属于缓存文件写入问题，不是当前源码解析错误
+
+## 2026-04-15
+- 初始化任务跟踪文件，准备核对环境机制与指标埋点。
+- 已确认默认运行链路为 `agent_ppo`。
+- 已确认环境配置文件会传入 `env.reset()`，因此地图随机、buff 数量、第二只怪物间隔属于环境真实配置，而不只是面板文案。
+- 已确认 PPO 动作空间只有 8 个移动方向；闪现和 buff 没有形成完整“观测-决策-奖励”闭环。
+- 已打开随机地图配置。
+- 已将 PPO 动作空间扩为 16 维并对齐环境协议，闪现动作现已可被策略直接输出。
+- 切换到新的子任务：修复 `agent_ppo` 训练震荡。
+- 已确认当前训练链路存在两个高概率稳定性问题：`advantage` 未标准化，以及“单局样本直接更新”。
+- 已确认当前 `learn()` 每批只更新一次参数，训练批次边界完全等于单局采样边界。
+- 已在 `code/agent_ppo/algorithm/algorithm.py` 增加批内 `advantage` 标准化。
+- 已在 `code/agent_ppo/workflow/train_workflow.py` 将训练改为多局样本聚合后再调用 `send_sample_data()`。
+- 已在 `code/agent_ppo/conf/conf.py` 新增 `TRAIN_EPISODES_PER_UPDATE=8` 与 `TRAIN_STEPS_PER_UPDATE=2048`。
+- 已完成语法级验证：源码 `compile(..., 'exec')` 通过。
+- `python -m py_compile` 因沙箱禁止写入 `__pycache__` 失败；导入级验证因项目运行时依赖 `common_python` 不在当前仓库内而阻塞。
+- 已新增学习率调度：`Adam + LambdaLR`，采用“线性 warmup + 余弦衰减”。
+- 已在训练日志中增加当前 `lr` 输出，便于观察 warmup 和衰减是否按预期生效。
+- 已将 actor 采样和 learner 训练的 masked softmax 统一到共享函数 `code/agent_ppo/probability.py`。
+- 已删除 `agent.py` 中旧的 numpy 版 `_legal_soft_max()`，避免 `old_prob` / `new_prob` 再出现公式漂移。
+- 已修复线上 `np.random.multinomial` 概率和大于 1 的报错：在 `agent.py` 中新增 `_normalize_probs()`，对 actor 采样概率做 `float64` 归一化和最后一维收口。
+- 已完成本地数值验证：归一化后的概率向量可稳定通过 `np.random.multinomial`。
+- 已将 learner 从“每批只更新一次”改为标准 PPO 风格的 `4 epoch + shuffled minibatch` 更新。
+- 已新增 `PPO_MINIBATCH_SIZE=256`、`PPO_EPOCHS=4`，并将 `VF_COEF` 下调到 `0.5`。
+- 已将 actor 模型刷新从“每局加载 latest”改为每 `8` 局刷新一次。
+- 已将 `BUFF_REWARD` 改为 `0.0`，减少训练目标与面板得分的不一致。
+- 已完成本轮修改的语法级验证，结果通过。
+- 已新增耗时监控指标并接入面板：`episode_time_ms`、`avg_step_time_ms`、`predict_time_ms`、`env_step_time_ms`、`model_refresh_time_ms`、`sample_send_time_ms`、`learn_batch_time_ms`、`learn_minibatch_time_ms`。
+- 已在 `workflow` 与 `algorithm` 中补充对应日志，便于同时从监控图和日志排查吞吐瓶颈。
+- 已新增 best model 保存逻辑：当单局 `total_score` 创新高时，自动保存到 `train/best/`。
+- best 工件包含一份 `json` 元信息和一份 `zip` 压缩模型；文件名包含分数、训练耗时和保存时间。
+- 已继续新增吞吐拆解指标：`feature_process_time_ms` 与 `reset_time_ms`，用于区分特征处理开销和环境重置开销。
+- 2026-04-17 已修复学习率调度推进粒度错误：将 `code/agent_ppo/algorithm/algorithm.py` 中的 `scheduler.step()` 从 minibatch 内层移动到一次完整 learner 批结束后执行。
+- 已完成最小验证：
+  - 通过 `ast.parse` 验证 `algorithm.py` 语法正确。
+  - 按当前配置计算学习率序列，确认第 `200` 个 learner 批达到 `3e-4`，第 `4999` 个 learner 批衰减到 `3e-5`，与 warmup + cosine 预期一致。
+- 2026-04-17 已修复 best model 保存目录依赖 `cwd` 的问题：将 `code/agent_ppo/workflow/train_workflow.py` 中的 `best_model_dir` 改为按源码路径回溯仓库根目录后写入 `train/best`。
+- 已完成最小验证：
+  - 通过 `ast.parse` 验证 `train_workflow.py` 语法正确。
+  - 直接计算路径解析结果，确认当前仓库落点为 `D:\code\python\project\kaiwu\train\best`；容器内对应 `/workspace/train/best`。
+## 2026-04-17 运行时 best 同步修复
+- 从 `train/log/aisrv/*.log` 确认运行中的保存路径是 `/data/projects/train/best`
+- 修改 `code/agent_ppo/workflow/train_workflow.py`：`EpisodeRunner` 现在优先读取 `KAIWU_BEST_MODEL_DIR`，不再依赖 `cwd`
+- 修改 `train/.docker-compose.yaml`：为 `learner` 和 `aisrv` 增加 `${KAIWU_BEST_MODEL}:/data/projects/train/best`
+- 修改 `train/.env`：新增 `KAIWU_BEST_MODEL=./best`
+- 验证完成：
+- `docker compose -f train/.docker-compose.yaml config` 已展开出 `KAIWU_BEST_MODEL_DIR: /data/projects/train/best`
+- `train_workflow.py` 已通过 `ast.parse`

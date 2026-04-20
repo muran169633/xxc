@@ -1,0 +1,8 @@
+/code/ckpt
+/dev/log
+*.env
+*.vscode
+/train/backup_model
+/train/log
+**/__pycache__
+/train/best

@@ -1,0 +1,95 @@
+# 发现记录
+
+## 当前发现
+- 2026-04-17 当前用户任务已切换：不再是训练稳定性修复，而是按 `todo.md` 重构模型与特征工程。
+- `todo.md` 内部先给出 30+ 维扩展摘要方案，但最终正式推荐版明确收敛为：
+  - `21x21x6` 局部网格
+  - `30` 维摘要，仅保留“资源/技能 4 + 阶段 5 + 威胁 5 + 移动动作级 16”
+  - `CNN + MLP + GRU + Actor/Critic`
+- `code/agent_ppo/feature/preprocessor.py` 当前仍输出旧版 82 维手工特征，包含：
+  - 怪物/宝箱/buff 坐标展开
+  - `reach[8]`
+  - 移动方向里的 `delta_treasure_after_move`
+  这些都与 `todo.md` 的正式版不一致。
+- `code/agent_ppo/model/model.py` 当前是单纯 `MLP -> actor/critic`，没有 CNN，也没有 GRU。
+- 当前训练链路本身不管理 RNN hidden state；要让 GRU 在训练和推理都闭合，最直接做法是：
+  - 在 preprocessor 里维护最近 `8` 帧历史窗口
+  - 将序列直接编码进 observation
+  - 模型内部再 reshape 成 `[B, T, frame_dim]` 做 CNN + MLP + GRU
+- `code/agent_ppo/feature/definition.py` 中 `ObsData` / `SampleData` 都只约束 observation 总长度，不限制其语义结构，因此允许把 flat observation 升级成“序列展平后的 observation”。
+- 当前已按上述路径落地，最终维度为：
+  - 单帧网格：`6 x 21 x 21 = 2646`
+  - 单帧摘要：`30`
+  - 单帧总计：`2676`
+  - 历史窗口：`8`
+  - observation 总长度：`21408`
+- 当前最小验证结果表明：
+  - `Model.forward()` 可以正确将 `21408` 还原成 `[B, 8, 2676]`
+  - 输出维度正确：`logits -> 16`, `value -> 1`
+  - `Preprocessor.feature_process()` 已实际输出 `21408` 维观测
+- `code/train_test.py` 默认运行 `ppo`，不是 `diy`。
+- `code/agent_ppo/workflow/train_workflow.py` 会读取 `agent_ppo/conf/train_env_conf.toml` 并在 `env.reset(self.usr_conf)` 时把环境配置传给环境。
+- `code/agent_ppo/conf/train_env_conf.toml` 中：
+  - `map_random = false`
+  - `buff_count = 2`
+  - `buff_cooldown = 200`
+  - `monster_interval = 300`
+  - `monster_speedup = 500`
+- `code/agent_ppo/conf/conf.py` 将动作空间固定为 `ACTION_NUM = 8`，注释明确为“8个移动方向”。
+- `code/agent_ppo/agent.py` 的 `action_process()` 直接返回一个整数动作，没有任何闪现/技能专门分支。
+- `code/agent_ppo/feature/preprocessor.py` 会读取：
+  - `hero["flash_cooldown"]`
+  - `hero["buff_remaining_time"]`
+  - `frame_state["monsters"]` 的前两个槽位
+  - `hero["treasure_collected_count"]`
+- `code/agent_ppo/feature/preprocessor.py` 只把 buff/flash 作为状态特征输入，没有看到：
+  - buff 位置或 buff 可见性特征
+  - 闪现动作输出
+  - 与 buff / flash 直接相关的奖励塑形
+- `code/agent_diy/*` 目前基本是模板，`observation_process()`、`action_process()`、`predict()` 等大量为 `pass`，不能视为“已考虑”。
+- 已修改 `code/agent_ppo/conf/train_env_conf.toml` 与 `code/agent_diy/conf/train_env_conf.toml`，将 `map_random` 打开为 `true`。
+- 已根据协议将 PPO 动作空间从 8 维扩到 16 维，对齐“8方向移动 + 8方向闪现”。
+- 已修改 PPO 合法动作掩码解析，兼容 `legal_action` 与协议中的 `legal_act` 字段名。
+- PPO 现在可以在环境合法动作允许时直接输出闪现动作值 `8~15`；但目前没有额外奖励鼓励何时用闪现，用不用主要依赖学习结果。
+
+## 2026-04-15 PPO 稳定性排查
+- `code/agent_ppo/algorithm/algorithm.py` 中 PPO policy loss 直接使用 `advantage`，未做标准化。
+- `code/agent_ppo/workflow/train_workflow.py` 当前是每局 `yield collector` 后立刻 `agent.send_sample_data(g_data)`，属于“单局一更”。
+- `code/agent_ppo/algorithm/algorithm.py` 当前每次 `learn()` 只做 1 次前向、1 次反向、1 次 `optimizer.step()`，没有跨 episode 聚合。
+- `code/agent_ppo/feature/definition.py` 的 GAE 逻辑会把宝箱奖励跳变直接传递到 `advantage` 与 `reward_sum`。
+- 当前监控图中的 `score` 与训练使用的 shaped reward 不是同一个目标；即使训练 loss 下降，也不保证面板得分单调提升。
+- actor 端和 learner 端的合法动作 softmax 目前仍是两套实现，这会继续带来 PPO ratio 偏差；本轮先不扩改这一项，避免同时引入太多变量。
+- 本轮已落地两项稳定性修复：
+  - `algorithm.learn()` 在进入 PPO loss 前对整个训练批次做 advantage 标准化。
+  - `workflow()` 改为按 `episodes>=8` 或 `steps>=2048` 聚合样本后再发送给 learner。
+- 本轮继续补上学习率调度：
+  - `Agent` 现在使用 `LambdaLR`。
+  - 调度曲线为：先线性 warmup，再余弦衰减到 `MIN_LR_RATIO`。
+  - 调度参数已放入 `code/agent_ppo/conf/conf.py`，当前默认：
+    - `WARMUP_UPDATES = 200`
+    - `LR_SCHEDULER_TOTAL_UPDATES = 5000`
+    - `MIN_LR_RATIO = 0.1`
+- 统一 masked softmax 后，actor 采样路径触发了一个数值闭合问题：`np.random.multinomial` 要求 `sum(pvals[:-1]) <= 1`，而 float32 概率在转成 float64 校验时可能略大于 1，导致 `predict()` 抛异常并返回 `None`。
+- 该问题已在 `code/agent_ppo/agent.py` 中修复：对采样概率做 `float64` 归一化、非负裁剪和最后一维收口，保证传给 numpy 的概率向量严格闭合。
+- 当前进一步落地的稳定性修复包括：
+  - `Algorithm.learn()` 不再是单次整批更新，现改为对同一批样本执行 `shuffle + minibatch + multi-epoch`。
+  - `EpisodeRunner` 不再每局 `load_model("latest")`，现改为每 `8` 局低频刷新一次。
+  - `VF_COEF` 从 `1.0` 下调到 `0.5`，降低 critic 不稳定时对总损失的拖拽。
+  - `BUFF_REWARD` 设为 `0.0`，使训练目标更接近官方 `step_score + treasure_score`。
+- 2026-04-17 学习率异常的直接原因已确认：
+  - `workflow` 外层虽然按聚合后的训练批调用一次 learner，但 `Algorithm.learn()` 内部会执行 `PPO_EPOCHS * ceil(batch_size / PPO_MINIBATCH_SIZE)` 次 `optimizer.step()`。
+  - 原实现把 `scheduler.step()` 放在每个 minibatch 后面，导致 `WARMUP_UPDATES` 和 `LR_SCHEDULER_TOTAL_UPDATES` 实际按 optimizer step 消耗，而不是按训练批消耗。
+  - 在当前默认配置 `2048 steps/update`、`256 minibatch`、`4 epochs` 下，一次 learner 批会推进 `32` 次 scheduler step，因此 warmup `200` 只需约 `6.25` 个 learner 批就结束，总调度 `5000` 也会被明显加速耗尽。
+  - 图上快速跌到 `3e-5` 并长期贴底，正是 `MIN_LR_RATIO = 0.1` 在调度过快耗尽后的表现。
+- 2026-04-17 best model 未落到宿主机的直接原因已确认：
+  - `EpisodeRunner.__init__()` 之前用 `os.getcwd()` 构造 `best_model_dir`，得到的是 `os.getcwd()/train/best`。
+  - compose 实际只保证 `/workspace/train` 被挂载到共享卷；训练进程当前工作目录如果不是 `/workspace`，best 工件就会写入容器内未挂载路径。
+  - 当前宿主机 `train/best/` 为空，learner 日志里也暂未出现 `[best]` 相关保存日志，说明此前 best 保存路径至少不稳定，无法依赖。
+  - 现已改为基于 `train_workflow.py` 文件位置回溯仓库根目录，再固定写入 `<repo>/train/best`；容器内对应路径即 `/workspace/train/best`，与共享卷一致。
+## 2026-04-17 运行时 best 保存问题补充
+- `train/log/aisrv/*.log` 已确认 best 实际保存到 `/data/projects/train/best/...`，不是 `/workspace/train/best/...`
+- 因此仅靠代码内推导 repo root 或 `cwd` 都不可靠，必须显式指定 best 输出目录
+- `train/.docker-compose.yaml` 之前没有把宿主机 `train/best` 绑定到 `/data/projects/train/best`，所以 best 文件不会实时出现在宿主机
+- 最小闭环修复是两步：
+- 代码优先读取 `KAIWU_BEST_MODEL_DIR`
+- 训练 compose 把 `${KAIWU_BEST_MODEL}` 绑定到 `/data/projects/train/best`
